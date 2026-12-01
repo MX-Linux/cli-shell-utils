@@ -46,7 +46,7 @@ LIB_DATE="Sat, 25 Feb 2023 12:45:10 -0500"
 : ${LOG_FILE:=/dev/null}
 : ${SCREEN_WIDTH:=$(stty size 2>/dev/null | cut -d" " -f2)}
 : ${SCREEN_WIDTH:=80}
-: ${USB_DIRTY_BYTES:=20000000}  # Need this small size for the progress bar to work
+: ${USB_DIRTY_BYTES:=20971520}  # Need this small size for the progress bar to work
 : ${PROG_BAR_WIDTH:=100}     # Width of progress bar in percent of screen width
 : ${VM_VERSION_PROG:=vmlinuz-version}
 : ${PROGRESS_SCALE:=100}
@@ -3112,7 +3112,7 @@ copy_with_progress() {
         return 0
     fi
 
-    set_dirty_bytes
+    set_dirty_bytes "$to"
 
     #(cp $CP_ARGS $from/* $to/ || fatal "$err_msg") &
 
@@ -3207,22 +3207,90 @@ copy_with_progress() {
 }
 
 #------------------------------------------------------------------------------
-# This makes the transfers a bit faster and makes the progress bars work.
+# Limit the write cache (dirty pages) of the TARGET device only: this makes the
+# progress bars work and the data is on the device when the copy is finished.
+#
+# Kernels >= 6.2 have per-device limits (bdi/strict_limit, bdi/max_bytes). A
+# udev rule (e.g. from mx-system) may already limit USB devices that way. The
+# kernel stores max_bytes as a share of the GLOBAL dirty limit, so lowering
+# the global vm.dirty_* values would shrink that limit to a few hundred KB and
+# slow the copy down a lot. So with per-device limits the global values are
+# never touched:
+#   strict_limit already 1   -> keep it (udev rule or the user's setting)
+#   no limit on the target   -> set it for the target, undo it afterwards
+# Old kernels: lower vm.dirty_bytes, restore what was set before.
+# Empty USB_DIRTY_BYTES -> do nothing.
+#   set_dirty_bytes <mount dir|device> [bytes]   (or old form: set_dirty_bytes [bytes])
 #------------------------------------------------------------------------------
 set_dirty_bytes() {
-    local bytes=${1:-$USB_DIRTY_BYTES}
+    local target=$1  bytes=${2:-$USB_DIRTY_BYTES}  bdi
+    case $target in
+        *[!0-9]*) ;;
+              "") ;;
+               *) bytes=$target ; target= ;;
+    esac
+    [ -n "$bytes" ] || return 0
+
+    if ls /sys/class/bdi/*/max_bytes &>/dev/null; then
+        bdi=$(target_bdi "$target")
+        if [ -z "$bdi" ]; then
+            echo "dirty: no device found for $target - write cache unchanged" >> $LOG_FILE
+            return 0
+        fi
+        if [ "$(cat $bdi/strict_limit 2>/dev/null)" = 1 ]; then
+            echo "dirty: $bdi already limited ($(cat $bdi/max_bytes) bytes) - unchanged" >> $LOG_FILE
+            return 0
+        fi
+        ORIG_BDI=$bdi
+        ORIG_BDI_RATIO=$(cat $bdi/max_ratio)
+        echo 1 > $bdi/strict_limit
+        echo $bytes > $bdi/max_bytes
+        echo "dirty: $bdi limited to $(cat $bdi/max_bytes) bytes" >> $LOG_FILE
+        return 0
+    fi
+
     ORIG_DIRTY_RATIO=$(sysctl -n vm.dirty_ratio)
     ORIG_DIRTY_BYTES=$(sysctl -n vm.dirty_bytes)
     sysctl vm.dirty_bytes=$bytes >> $LOG_FILE
 }
 
 #------------------------------------------------------------------------------
+# The bdi (sysfs dir with the write cache limits) of a mount dir or device.
+# Partitions share the bdi of their disk; dm devices (LUKS) have their own.
+#------------------------------------------------------------------------------
+target_bdi() {
+    local target=$1  src kname sys
+    [ -n "$target" ] || return
+    if [ -d "$target" ]; then
+        src=$(findmnt -no SOURCE --target "$target" 2>/dev/null)
+    else
+        src=$target
+    fi
+    kname=$(lsblk -dno KNAME "$src" 2>/dev/null)
+    [ -n "$kname" ] || return
+    sys=/sys/class/block/$kname
+    if [ -d $sys/bdi ]; then
+        readlink -f $sys/bdi
+    elif [ -d $sys/../bdi ]; then
+        readlink -f $sys/../bdi
+    fi
+}
+
+#------------------------------------------------------------------------------
 # Restore to the original values
 #------------------------------------------------------------------------------
 restore_dirty_bytes_and_ratio() {
-    [ -n "$ORIG_DIRTY_BYTES" ] && sysctl vm.dirty_bytes=$ORIG_DIRTY_BYTES >> $LOG_FILE
-    [ -n "$ORIG_DIRTY_RATIO" ] && sysctl vm.dirty_ratio=$ORIG_DIRTY_RATIO >> $LOG_FILE
-    unset ORIG_DIRTY_BYTES ORIG_DIRTY_RATIO
+    if [ -n "$ORIG_BDI" ]; then
+        echo 0 > $ORIG_BDI/strict_limit 2>/dev/null
+        echo $ORIG_BDI_RATIO > $ORIG_BDI/max_ratio 2>/dev/null
+        echo "dirty: $ORIG_BDI restored" >> $LOG_FILE
+    fi
+    if [ "${ORIG_DIRTY_BYTES:-0}" != 0 ]; then
+        sysctl vm.dirty_bytes=$ORIG_DIRTY_BYTES >> $LOG_FILE
+    elif [ -n "$ORIG_DIRTY_RATIO" ]; then
+        sysctl vm.dirty_ratio=$ORIG_DIRTY_RATIO >> $LOG_FILE
+    fi
+    unset ORIG_BDI ORIG_BDI_RATIO ORIG_DIRTY_BYTES ORIG_DIRTY_RATIO
 }
 
 #------------------------------------------------------------------------------
@@ -3364,7 +3432,7 @@ dd_live_usb() {
     local file_size=$(sector_size "$file")
     local start_size=$(sectors_written $dev)
 
-    set_dirty_bytes
+    set_dirty_bytes "$device"
 
     (dd if="$file" of=$device status=none bs=1M || fatal "dd command failed") &
     COPY_PPID=$!
