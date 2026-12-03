@@ -1,3 +1,9 @@
+cli-shell-utils (0.4.2+11mx25) mx; urgency=medium
+
+  * Write cache limit per target device instead of the global vm.dirty_*
+
+ -- Dolphin Oracle <dolphinoracle@gmail.com>  Wed, 02 Dec 2026 22:58:17 -0500
+
 cli-shell-utils (0.4.2+10mx25) mx; urgency=medium
 
   * add virtual block device major number (252)
