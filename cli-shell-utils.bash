@@ -21,8 +21,8 @@
 LIB_NAME="cli-shell-utils"
 #LIB_VERSION="2.41.05"
 #LIB_DATE="Tue 05 Nov 2019 08:50:59 PM MST"
-LIB_VERSION="2.41.05-2302"
-LIB_DATE="Sat, 25 Feb 2023 12:45:10 -0500"
+LIB_VERSION="2.41.11-2026"
+LIB_DATE="Wed, 2 Dec 2026 22:58:45 -0500"
 
 : ${ME:=${0##*/}}
 : ${MY_DIR:=$(dirname "$(readlink -f $0)")}
